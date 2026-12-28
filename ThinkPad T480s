@@ -1,0 +1,198 @@
+# ThinkPad T480s: Thunderbolt port and dock fault
+
+## Goal
+
+Find out why the Thunderbolt 3 dock does not work properly, then repair or work
+around it.
+
+## Current state
+
+**Likely a hardware or firmware fault on the Thunderbolt port side of the
+laptop. Not proven.**
+
+As of 2026-12-28 13:54: on mains but **not charging**, battery 64% and falling,
+14 power-source changes in 2 minutes. The charger needs to be on the non-Thunderbolt
+USB-C port. If it is already there, the fault is wider than the Thunderbolt port.
+
+### Hardware
+
+- ThinkPad T480s, type 20L8, BIOS 1.62, Windows 11 (installed 2026-12-19)
+- ThinkPad Thunderbolt 3 Dock Gen2 (40AN), firmware read as 3.1.82
+- 65 W USB-C charger
+- Three Dell UP3017 monitors
+
+### Symptoms
+
+- No Thunderbolt controller in Windows, present or hidden. `ThunderboltService`
+  is stopped.
+- Dock runs in USB-only fallback: Ethernet, audio, hubs and monitors work.
+- With the charger in the Thunderbolt port: power drops and reconnects every few
+  seconds, the screen flickers, the battery does not charge.
+- `UCM-UCSI ACPI Device` (`ACPI\USBC000\0`) fails (`FAILED_POST_START`), later
+  disappeared. Live kernel event `0x1D4` (`UcmUcsiCx`).
+- One USB 3 port on the dock keeps failing to enumerate (port reset, set address
+  and descriptor errors). Probably the USB 3 half of a monitor's hub, on the
+  chain with the HyperX headset. Treated as a separate cable or port problem.
+
+### Already tried, no change
+
+| Check | Result |
+|---|---|
+| BIOS Thunderbolt settings | Enabled, security `NoSecurity` |
+| BIOS Assist Mode on (was off) | No controller |
+| Cold boot (boot type 0x0) | No controller; fault returned with charger in TB port |
+| `pnputil /scan-devices` | No controller |
+| Lenovo System Update 5.08.04.85, list only | No updates offered |
+| Charger moved to the other USB-C port (13:25) | Power steady for 2 min, but only a short test |
+
+Caveats:
+
+- The dock cable was never confirmed to be in the lightning-bolt port.
+- "No updates" does not mean the controller firmware is current: the T480s
+  package (`n22th11w`) is only offered when the controller is detected.
+- Lenovo's dock firmware tool (`HUBIspTool`, `VL810API.dll`) crashed 16 times on
+  2026-12-27 17:23-17:28. Do not rerun it while the ports are unstable.
+
+### Other events
+
+- 2026-12-27 17:59: unclean reboot, no bugcheck code, cause unknown.
+- A 0x9F blue screen report dated 18 December is old and still queued.
+
+## Next steps
+
+- [ ] Keep the Thunderbolt port empty; charge from the other USB-C port and
+      check that the battery actually charges.
+- [ ] Back up important files.
+- [ ] Emergency reset: shut down, unplug everything, press the reset hole on the
+      bottom with a paperclip (confirm the hole in the User Guide), wait a
+      minute, start with the charger in the non-TB port.
+- [ ] Linux live USB test (below).
+- [ ] Try the dock on another Thunderbolt laptop, or another TB device here.
+- [ ] If nothing helps: repair quote (motherboard) or keep using USB mode.
+
+Repair shop description: "Thunderbolt port doesn't detect the controller,
+charging drops repeatedly, and the USB-C UCSI device fails after a cold boot."
+
+## Linux live USB test
+
+Ubuntu or Linux Mint, "Try" mode (installs nothing). Boot with F12. Have the
+BitLocker recovery key ready if the drive is encrypted. Dock in the Thunderbolt
+port, charger in the other one.
+
+`fwupdmgr` (package `fwupd`) and `boltctl` (package `bolt`) are normally
+included. If missing: `sudo apt update && sudo apt install fwupd bolt`.
+
+Look for the controller:
+
+```bash
+lspci -nn | grep -iE "thunderbolt|JHL"
+boltctl list
+ls /sys/bus/thunderbolt/devices
+sudo dmesg | grep -iE "thunderbolt|ucsi|typec"
+```
+
+If nothing shows, try forcing it on (the control may not exist on this laptop),
+then repeat:
+
+```bash
+echo 1 | sudo tee /sys/bus/wmi/devices/86CCFD48-205E-4A77-9C48-2021CBEDE341*/force_power
+```
+
+If it shows, read the firmware state (needs internet). These do not flash:
+
+```bash
+cat /sys/bus/thunderbolt/devices/0-0/nvm_version
+fwupdmgr refresh
+fwupdmgr get-devices
+fwupdmgr get-updates
+```
+
+| Result | Meaning |
+|---|---|
+| Controller and dock appear | Hardware responds; look at Windows |
+| Controller only | Firmware, port or cable |
+| Nothing, even forced | Hardware fault likely |
+
+Do not flash while power is unstable. A failed flash can kill the controller.
+
+### Further troubleshooting in Linux
+
+Run these in the same live session. Device names vary between laptops, and a
+missing path is itself worth noting.
+
+**Save a report first.** The live session is lost on restart, so copy the file
+to a second USB stick or send it to yourself.
+
+```bash
+{
+  uname -r
+  lspci -nnk
+  lsusb -t
+  boltctl list --all
+  ls -l /sys/bus/thunderbolt/devices /sys/class/typec
+  sudo dmesg
+} > ~/tb-report.txt 2>&1
+```
+
+**Charging stability.** Test each USB-C port with the charger, a few minutes each.
+If it also drops in Linux, Windows and its drivers are not the cause.
+
+```bash
+upower --monitor-detail
+grep . /sys/class/power_supply/*/online /sys/class/power_supply/BAT*/status /sys/class/power_supply/BAT*/capacity
+udevadm monitor --kernel --subsystem-match=power_supply --subsystem-match=typec --subsystem-match=thunderbolt
+```
+
+**Watch the kernel while plugging the dock into the Thunderbolt port.** No new
+lines at all means the laptop did not notice the plug.
+
+```bash
+sudo dmesg --follow
+```
+
+**USB-C control (UCSI).** Look for errors, then reload the driver once. Reloading
+may briefly change what the ports report.
+
+```bash
+sudo dmesg | grep -iE "ucsi|typec"
+grep . /sys/class/typec/port*/{data_role,power_role,power_operation_mode}
+sudo modprobe -r ucsi_acpi && sudo modprobe ucsi_acpi
+```
+
+**Rescan PCI**, in case the controller appeared late:
+
+```bash
+echo 1 | sudo tee /sys/bus/pci/rescan
+lspci -nn | grep -iE "thunderbolt|JHL"
+```
+
+**Dock listed but not working:** authorize it, using the UUID from the list.
+
+```bash
+boltctl list
+sudo boltctl authorize <uuid>
+```
+
+**The failing USB 3 port on the dock.** Run `lsusb -t`, replug the monitor USB
+cable, and check `sudo dmesg | tail -30`. The same enumeration errors in Linux
+point to the cable, monitor or dock port.
+
+**Firmware update**, only if all of these are true: the controller is visible,
+`fwupdmgr get-updates` offers a Thunderbolt update, the charger is on the
+non-Thunderbolt port, and power has been steady for several minutes.
+
+```bash
+fwupdmgr update
+```
+
+Read the prompt first: it may offer other firmware too. Do not use `--force`.
+Do not unplug or power off until it finishes and the laptop restarts.
+
+## References
+
+- [Lenovo statement on the T480-generation Thunderbolt firmware fault](https://www.notebookcheck.net/Lenovo-statement-Thunderbolt-firmware-responsible-for-ThinkPad-USB-C-failures.451307.0.html)
+- [T480s Thunderbolt firmware utility](https://support.lenovo.com/us/en/downloads/ds504661-thunderbolt-firmware-update-utility-for-windows-10-version-1709-or-later-thinkpad-t480s)
+- [Hardware Maintenance Manual](https://download.lenovo.com/pccbbs/mobiles_pdf/t480s-hmm_en.pdf)
+- [User Guide (support page)](https://pcsupport.lenovo.com/us/en/products/laptops-and-netbooks/thinkpad-t-series-laptops/thinkpad-t480s-type-20l7-20l8/20l8/document-userguide)
+- [T480s dead port revived with fwupd (forum report)](https://forums.tomshardware.com/threads/lenovo-thinkpad-t480s-dead-thunderbolt-port.3837241/)
+- [Emergency reset fixing a UCSI loop on another ThinkPad (forum report)](https://forums.lenovo.com/t5/ThinkPad-P-and-W-Series-Mobile-Workstations/Thunderbolt-4-Workstation-stopped-working-UCM-UCSI-ACPI-Device-keeps-disconnecting/m-p/5278090)
